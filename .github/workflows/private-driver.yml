@@ -1,0 +1,462 @@
+name: Build and publish signed driver
+
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: Published upstream release tag (blank uses the newest release)
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: private-driver-x64
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPOSITORY: sandboxie-plus/Sandboxie
+  UPSTREAM_URL: https://github.com/sandboxie-plus/Sandboxie.git
+  UPSTREAM_BRANCH: master
+  PATCH_ANCHOR: patch-anchor
+  RELEASE_MARKER: '<!-- private-driver-release -->'
+
+jobs:
+  prepare:
+    name: Sync fork and prepare release source
+    if: github.repository != 'sandboxie-plus/Sandboxie' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions: { contents: write }
+    outputs:
+      release: ${{ steps.prepare.outputs.release }}
+    steps:
+      - name: Sync fork and select release
+        id: prepare
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUSH_TOKEN: ${{ secrets.DRIVER_RELEASE_TAG_TOKEN || github.token }}
+          REQUESTED_TAG: ${{ inputs.upstream_tag }}
+          PATCH_SHA: ${{ vars.DRIVER_PATCH_SHA }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GIT_COMMITTER_NAME: github-actions[bot]
+          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+          GIT_TERMINAL_PROMPT: '0'
+          RELEASE_HELPERS: &release_helpers |
+            die() { echo "::error::$*" >&2; exit 1; }
+            is_sha() { [[ "$1" =~ ^[0-9a-f]{40}$ ]]; }
+            ref_sha() { awk -v ref="$1" '$2 == ref { print $1 }'; }
+            auth_git=(git -c credential.helper= -c 'credential.helper=!gh auth git-credential')
+            fork_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+
+            tag_commit() {
+              local cmd=("${auth_git[@]}")
+              [[ "$1" != "$UPSTREAM_URL" ]] || cmd=(git)
+              "${cmd[@]}" ls-remote "$1" "$2" "$2^{}" |
+                awk -v ref="$2" '$2 == ref { sha=$1 } $2 == ref "^{}" { peeled=$1 }
+                  END { print (peeled ? peeled : sha) }'
+            }
+
+            find_release() {
+              gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+                jq -c --arg tag "$1" '[.[][] | select(.tag_name == $tag)] |
+                  if length <= 1 then .[0] else error("Duplicate releases") end'
+            }
+
+            check_release() {
+              jq -e --arg marker "$RELEASE_MARKER" --arg upstream "Upstream commit: \`$2\`" \
+                --arg patch "Patch commit: \`$3\`" --arg source "Source commit: \`$4\`" '
+                (.body // "" | split("\n") | map(rtrimstr("\r"))) as $lines |
+                all([$marker, $upstream, $patch, $source][]; . as $line | $lines | index($line) != null) and
+                (.assets | length <= 1 and all(.[]; .name == "SbieDrv.sys"))
+              ' <<< "$1" > /dev/null || die 'Unexpected release provenance or assets.'
+            }
+
+            has_verified_asset() {
+              jq -e '
+                (.body // "" | split("\n") | map(rtrimstr("\r"))) as $lines |
+                .assets | length == 1 and any(.[];
+                  .name == "SbieDrv.sys" and .state == "uploaded" and .size > 0 and
+                  ((.digest // "") | test("^sha256:[0-9a-f]{64}$")) and
+                  (("SHA-256: `" + (.digest | sub("^sha256:"; "")) + "`") as $line |
+                    $lines | index($line) != null))
+              ' <<< "$1" > /dev/null
+            }
+        run: |
+          set -euo pipefail
+          source <(printf '%s\n' "$RELEASE_HELPERS")
+
+          push() {
+            GH_TOKEN="$PUSH_TOKEN" "${auth_git[@]}" push "$@"
+          }
+
+          patch="${PATCH_SHA,,}"
+          is_sha "$patch" || die 'Invalid DRIVER_PATCH_SHA.'
+          branch_ref="refs/heads/$DEFAULT_BRANCH"
+          fork_branch="refs/remotes/origin/$DEFAULT_BRANCH"
+          anchor_ref="refs/tags/$PATCH_ANCHOR"
+          upstream_ref="refs/heads/$UPSTREAM_BRANCH"
+          workflow_path='.github/workflows/private-driver.yml'
+          refs="$("${auth_git[@]}" ls-remote "$fork_url" "$branch_ref" "$anchor_ref")"
+          old_head="$(ref_sha "$branch_ref" <<< "$refs")"
+          upstream_head="$(git ls-remote "$UPSTREAM_URL" "$upstream_ref" | ref_sha "$upstream_ref")"
+          is_sha "$old_head" && is_sha "$upstream_head" || die 'Could not resolve branch heads.'
+          [[ "$(ref_sha "$anchor_ref" <<< "$refs")" == "$patch" ]] || die 'Missing or invalid patch-anchor.'
+
+          # Avoid fetching when the fork already contains the upstream head.
+          synced=false
+          if [[ "$old_head" == "$upstream_head" ]] ||
+            gh api "repos/$GITHUB_REPOSITORY/compare/$upstream_head...$old_head?per_page=1" \
+              --jq '.behind_by' 2>/dev/null | grep -qx '0'; then
+            synced=true
+          fi
+
+          loaded=false
+          load_repo() {
+            [[ "$loaded" == false ]] || return 0
+            git init -q "$RUNNER_TEMP/driver-repo"
+            cd "$RUNNER_TEMP/driver-repo"
+            git config core.hooksPath /dev/null
+            git config rerere.enabled false
+            git remote add origin "$fork_url"
+            "${auth_git[@]}" fetch --no-tags --no-recurse-submodules origin \
+              "$anchor_ref:$anchor_ref" "$branch_ref:$fork_branch"
+            [[ "$(git rev-parse "$anchor_ref")" == "$patch" ]] || die 'Patch anchor changed; retry.'
+            [[ "$(git rev-parse "$fork_branch")" == "$old_head" ]] || die 'Fork branch changed; retry.'
+            local resolved extra
+            read -r resolved parent extra <<< "$(git rev-list --parents -n 1 "$patch")"
+            [[ "$resolved" == "$patch" && -n "$parent" && -z "$extra" ]] || die 'Expected a single non-merge patch commit.'
+            loaded=true
+          }
+
+          fetch_upstream() {
+            if ! git cat-file -e "$1^{commit}" 2>/dev/null; then
+              git fetch --no-tags --no-recurse-submodules "$UPSTREAM_URL" "$2"
+              [[ "$(git rev-parse 'FETCH_HEAD^{commit}')" == "$1" ]] || die 'Upstream ref changed; retry.'
+            fi
+          }
+
+          stage_private_workflow() {
+            git rm -rf --ignore-unmatch -- .github/workflows
+            git restore --source="$1" --staged --worktree -- "$workflow_path"
+          }
+
+          rebase_args=(--no-fork-point --no-gpg-sign --reapply-cherry-picks --empty=stop)
+          if [[ "$synced" == false ]]; then
+            load_repo
+            fetch_upstream "$upstream_head" "$upstream_ref"
+            git merge-base --is-ancestor "$parent" "$upstream_head" || die 'Upstream lost the original patch base.'
+            base="$(git merge-base "$old_head" "$upstream_head")"
+            if [[ "$base" != "$upstream_head" ]]; then
+              # Recreate the workflow-only tip after rebasing the commits below it.
+              # Replaying its deletions would conflict when upstream changes a workflow.
+              workflow_parent="$(git rev-parse "$old_head^")"
+              [[ "$(git rev-list --parents -n 1 "$old_head")" == "$old_head $workflow_parent" ]] ||
+                die 'Expected a non-merge workflow commit at the fork tip.'
+              git merge-base --is-ancestor "$base" "$workflow_parent" &&
+                git diff --quiet "$workflow_parent" "$old_head" -- . ':(top,exclude).github/workflows' ||
+                die 'Expected the fork tip to change only workflow files.'
+              git switch --detach "$workflow_parent"
+              git rebase "${rebase_args[@]}" --onto "$upstream_head" "$base"
+              stage_private_workflow "$old_head"
+              git commit --no-gpg-sign -C "$old_head"
+              push --force-with-lease="$branch_ref:$old_head" origin "HEAD:$branch_ref"
+            fi
+          fi
+
+          # Select the newest published release, including prereleases.
+          if [[ -n "$REQUESTED_TAG" ]]; then
+            encoded="$(jq -rn --arg tag "$REQUESTED_TAG" '$tag | @uri')"
+            release="$(gh api "repos/$UPSTREAM_REPOSITORY/releases/tags/$encoded")"
+            jq -e '.draft == false and .published_at != null' <<< "$release" > /dev/null || die 'Requested release is not published.'
+          else
+            release="$(gh api --paginate --slurp "repos/$UPSTREAM_REPOSITORY/releases?per_page=100" |
+              jq -c '[.[][] | select(.draft == false and .published_at != null)] | max_by(.published_at)')"
+            [[ "$release" != null ]] || exit 0
+          fi
+
+          tag="$(jq -r '.tag_name' <<< "$release")"
+          tag_ref="refs/tags/$tag"
+          git check-ref-format "$tag_ref"
+          [[ "$tag_ref" != "$anchor_ref" ]] || die 'Release tag conflicts with the patch anchor.'
+          upstream="$(tag_commit "$UPSTREAM_URL" "$tag_ref")"
+          existing_tag="$(tag_commit "$fork_url" "$tag_ref")"
+          is_sha "$upstream" || die 'Could not resolve upstream release tag.'
+          existing="$(find_release "$tag")"
+
+          if [[ "$existing" != null ]]; then
+            is_sha "$existing_tag" || die 'Existing release has no source tag.'
+            check_release "$existing" "$upstream" "$patch" "$existing_tag"
+            if jq -e '.draft == false' <<< "$existing" > /dev/null; then
+              jq -e 'any(.assets[]; .state == "uploaded" and .size > 0)' <<< "$existing" > /dev/null || die 'Published driver asset is missing.'
+              echo "Release $tag is already published."
+              exit 0
+            fi
+          fi
+
+          # Apply the driver patch and keep the fork's workflow layout in the release source.
+          load_repo
+          fetch_upstream "$upstream" "$tag_ref"
+          git merge-base "$parent" "$upstream" > /dev/null || die 'Unrelated release history.'
+          git switch --detach "$patch"
+          git rebase "${rebase_args[@]}" --committer-date-is-author-date --onto "$upstream" "$parent"
+          commit="$(git rev-parse HEAD)"
+          [[ "$(git rev-list --parents -n 1 HEAD)" == "$commit $upstream" ]] || die 'Expected exactly one patch on the release commit.'
+          if [[ "$existing_tag" != "$commit" ]]; then
+            release_workflow="$old_head"
+            if [[ -n "$existing_tag" ]]; then
+              # Reproduce a pending tag with the workflow version it was created with.
+              "${auth_git[@]}" fetch --no-tags --no-recurse-submodules origin "$tag_ref"
+              [[ "$(git rev-parse 'FETCH_HEAD^{commit}')" == "$existing_tag" ]] || die 'Source tag changed; retry.'
+              release_workflow="$existing_tag"
+            fi
+            [[ "$(git ls-tree -r --name-only "$release_workflow" -- .github/workflows)" == "$workflow_path" ]] ||
+              die 'Expected only private-driver.yml in the source workflow layout.'
+            stage_private_workflow "$release_workflow"
+            GIT_COMMITTER_DATE="$(git show -s --format=%aI HEAD)" git commit --amend --no-edit --no-gpg-sign
+            commit="$(git rev-parse HEAD)"
+            [[ -z "$existing_tag" || "$existing_tag" == "$commit" ]] || die "Tag $tag points to a different commit."
+          fi
+          if [[ -z "$existing_tag" ]]; then
+            push origin "$commit:$tag_ref"
+          fi
+          [[ "$(tag_commit "$fork_url" "$tag_ref")" == "$commit" ]] || die 'Source tag verification failed.'
+
+          # Resume a draft with an intact, previously signed asset without Windows.
+          if [[ "$existing" != null ]] && has_verified_asset "$existing"; then
+            [[ "$(tag_commit "$UPSTREAM_URL" "$tag_ref")" == "$upstream" ]] || die 'Upstream release tag changed.'
+            gh release edit --repo "$GITHUB_REPOSITORY" --draft=false -- "$tag"
+            echo "Recovered release $tag from its verified draft asset."
+            exit 0
+          fi
+
+          metadata="$(jq -c --arg upstream "$upstream" --arg patch "$patch" --arg commit "$commit" '
+            {tag: .tag_name, title: ((.name | select(. != null and . != "")) // .tag_name),
+              prerelease, url: .html_url, upstream: $upstream, patch: $patch, commit: $commit}
+          ' <<< "$release")"
+          echo "release=$metadata" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build x64 driver
+    needs: prepare
+    if: needs.prepare.outputs.release != ''
+    runs-on: windows-2022
+    timeout-minutes: 30
+    permissions: { contents: read }
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - name: Download exact source archive
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_SHA: ${{ fromJSON(needs.prepare.outputs.release).commit }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:BUILD_SHA -notmatch '^[0-9a-f]{40}$') { throw 'Invalid build SHA.' }
+          $archive = Join-Path $env:RUNNER_TEMP 'source.zip'
+          $source = Join-Path $env:RUNNER_TEMP 'driver-source'
+          $url = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/zipball/$env:BUILD_SHA"
+          curl.exe --fail --silent --show-error --location --retry 3 `
+              --header "Authorization: Bearer $env:GH_TOKEN" `
+              --header 'Accept: application/vnd.github+json' `
+              --output $archive $url
+          if ($LASTEXITCODE -ne 0) { throw 'Source download failed.' }
+          New-Item -ItemType Directory -Path $source | Out-Null
+          tar.exe -xf $archive -C $source
+          if ($LASTEXITCODE -ne 0) { throw 'Source extraction failed.' }
+          Remove-Item -LiteralPath $archive
+          $roots = @(Get-ChildItem -LiteralPath $source -Directory)
+          if ($roots.Count -ne 1 -or !(Test-Path -LiteralPath (Join-Path $roots[0].FullName 'Sandboxie\SandboxDrv.sln'))) {
+              throw 'Unexpected source archive structure.'
+          }
+          "SOURCE_DIR=$($roots[0].FullName)" >> $env:GITHUB_ENV
+
+      - uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57 # v3.0.0
+
+      - name: Build the x64 driver
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-Location -LiteralPath $env:SOURCE_DIR
+          msbuild Sandboxie\SandboxDrv.sln /t:Build /m /p:Configuration=SbieRelease /p:Platform=x64 /p:SignMode=Off
+          exit $LASTEXITCODE
+
+      - name: Upload the unsigned driver
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-driver-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.SOURCE_DIR }}/Sandboxie/Bin/x64/SbieRelease/SbieDrv.sys
+          if-no-files-found: error
+          retention-days: 7
+
+  sign:
+    name: Sign and verify driver
+    needs: build
+    runs-on: windows-2022
+    timeout-minutes: 10
+    environment: driver-signing
+    outputs:
+      artifact-id: ${{ steps.signed.outputs.artifact-id }}
+    steps:
+      - name: Download the unsigned driver
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
+          path: ${{ runner.temp }}/private-driver
+
+      - name: Sign and verify the driver
+        shell: pwsh
+        env:
+          PFX_BASE64: ${{ secrets.DRIVER_SIGNING_PFX_BASE64 }}
+          PFX_PASSWORD: ${{ secrets.DRIVER_SIGNING_PFX_PASSWORD }}
+          ROOT_BASE64: ${{ vars.DRIVER_SIGNING_ROOT_BASE64 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:PFX_BASE64)) {
+              throw 'Configure DRIVER_SIGNING_PFX_BASE64.'
+          }
+          $driver = Get-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'private-driver\SbieDrv.sys')
+          $sdkBin = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+          $signTool = Get-ChildItem -LiteralPath $sdkBin -Directory |
+              Where-Object { $_.Name -match '^10\.\d+\.\d+\.\d+$' } |
+              Sort-Object { [version]$_.Name } -Descending |
+              ForEach-Object { Join-Path $_.FullName 'x64\signtool.exe' } |
+              Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+              Select-Object -First 1
+          if (!$signTool) { throw 'SignTool was not found in the Windows SDK.' }
+
+          $pfx = Join-Path $env:RUNNER_TEMP 'driver-signing.pfx'
+          $rootFile = Join-Path $env:RUNNER_TEMP 'driver-signing-root.cer'
+          $pfxImport = @{ FilePath = $pfx; CertStoreLocation = 'Cert:\CurrentUser\My' }
+          if ($env:PFX_PASSWORD) {
+              $pfxImport.Password = ConvertTo-SecureString $env:PFX_PASSWORD -AsPlainText -Force
+          }
+          $pfxBytes = [Convert]::FromBase64String($env:PFX_BASE64)
+          $env:PFX_BASE64 = $null
+          $env:PFX_PASSWORD = $null
+          $imported = @()
+          $addedRoot = $null
+          try {
+              [IO.File]::WriteAllBytes($pfx, $pfxBytes)
+              $imported = @(Import-PfxCertificate @pfxImport)
+              Remove-Item -LiteralPath $pfx
+              $signers = @($imported | Where-Object HasPrivateKey)
+              if ($signers.Count -ne 1) { throw 'Expected exactly one private signing key in the PFX.' }
+              $signer = $signers[0]
+
+              # Trust the custom public root only on this signing runner.
+              $root = $null
+              if ($env:ROOT_BASE64) {
+                  $root = [Security.Cryptography.X509Certificates.X509Certificate2]::new(
+                      [Convert]::FromBase64String($env:ROOT_BASE64))
+              } elseif ($signer.Subject -eq $signer.Issuer) {
+                  $root = $signer
+              }
+              if ($root -and !(Test-Path -LiteralPath "Cert:\LocalMachine\Root\$($root.Thumbprint)") -and
+                  !(Test-Path -LiteralPath "Cert:\CurrentUser\Root\$($root.Thumbprint)")) {
+                  [IO.File]::WriteAllBytes($rootFile, $root.RawData)
+                  & certutil.exe -f -addstore Root $rootFile
+                  if ($LASTEXITCODE -ne 0) { throw 'Could not install the public root.' }
+                  $addedRoot = $root.Thumbprint
+              }
+
+              & $signTool sign /s My /sha1 $signer.Thumbprint /fd SHA256 /ph /tr 'http://timestamp.digicert.com' /td SHA256 $driver.FullName
+              if ($LASTEXITCODE -ne 0) { throw 'Driver signing or timestamping failed.' }
+              & $signTool verify /pa /all /tw /v $driver.FullName
+              if ($LASTEXITCODE -ne 0) { throw 'Authenticode verification failed.' }
+              $signature = Get-AuthenticodeSignature -LiteralPath $driver.FullName
+              if ($signature.SignerCertificate.Thumbprint -ne $signer.Thumbprint) {
+                  throw 'The signature does not match the certificate imported from the PFX.'
+              }
+          } finally {
+              [Array]::Clear($pfxBytes)
+              if ($pfxImport.Password) { $pfxImport.Password.Dispose() }
+              foreach ($certificate in $imported) {
+                  $certificatePath = "Cert:\CurrentUser\My\$($certificate.Thumbprint)"
+                  if (Test-Path -LiteralPath $certificatePath) {
+                      Remove-Item -LiteralPath $certificatePath -DeleteKey:$($certificate.HasPrivateKey) -ErrorAction Continue
+                  }
+              }
+              if ($addedRoot) {
+                  Remove-Item -LiteralPath "Cert:\LocalMachine\Root\$addedRoot" -ErrorAction Continue
+              }
+              foreach ($file in @($pfx, $rootFile)) {
+                  if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force }
+              }
+          }
+
+      - name: Upload the signed driver
+        id: signed
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-driver-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/private-driver/SbieDrv.sys
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish signed driver
+    needs: [prepare, sign]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: { contents: write }
+    steps:
+      - name: Download the signed driver
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          artifact-ids: ${{ needs.sign.outputs.artifact-id }}
+          path: ${{ runner.temp }}/signed-driver
+
+      - name: Publish the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ needs.prepare.outputs.release }}
+          GIT_TERMINAL_PROMPT: '0'
+          RELEASE_HELPERS: *release_helpers
+        run: |
+          set -euo pipefail
+          source <(printf '%s\n' "$RELEASE_HELPERS")
+          driver="$RUNNER_TEMP/signed-driver/SbieDrv.sys"
+          test -s "$driver"
+          tag="$(jq -r '.tag' <<< "$RELEASE")"
+          commit="$(jq -r '.commit' <<< "$RELEASE")"
+          tag_ref="refs/tags/$tag"
+          [[ "$(tag_commit "$fork_url" "$tag_ref")" == "$commit" ]] || die 'Source tag changed.'
+          [[ "$(tag_commit "$UPSTREAM_URL" "$tag_ref")" == "$(jq -r '.upstream' <<< "$RELEASE")" ]] || die 'Upstream release tag changed.'
+
+          title="$(jq -r '.title' <<< "$RELEASE")"
+          prerelease="$(jq -r '.prerelease' <<< "$RELEASE")"
+          hash="$(sha256sum "$driver" | cut -d ' ' -f 1)"
+          notes="$(jq -r --arg hash "$hash" --arg marker "$RELEASE_MARKER" '
+            "Signed x64 Sandboxie driver for systems configured for the custom signer.\n\n" +
+            "Upstream release: \(.url)\nUpstream commit: `\(.upstream)`\nPatch commit: `\(.patch)`\n" +
+            "Source commit: `\(.commit)`\nSHA-256: `\($hash)`\n\n\($marker)"
+          ' <<< "$RELEASE")"
+          existing="$(find_release "$tag")"
+          args=(--repo "$GITHUB_REPOSITORY" --title "$title" --notes "$notes" --prerelease="$prerelease")
+          if [[ "$existing" == null ]]; then
+            gh release create "${args[@]}" --verify-tag --draft -- "$tag"
+          else
+            check_release "$existing" "$(jq -r '.upstream' <<< "$RELEASE")" "$(jq -r '.patch' <<< "$RELEASE")" "$commit"
+            if jq -e --arg notes "$notes" --arg digest "sha256:$hash" '
+              .draft == false and (.body // "" | rtrimstr("\n")) == $notes and
+              any(.assets[]; .name == "SbieDrv.sys" and .state == "uploaded" and .digest == $digest)
+            ' <<< "$existing" > /dev/null; then
+              echo 'Release already published with the same signed asset.'
+              exit 0
+            fi
+            jq -e '.draft == true' <<< "$existing" > /dev/null || die 'Existing release cannot be resumed.'
+            # Record the new signed asset hash before uploading it so a failed publish can be resumed.
+            gh release edit "${args[@]}" --draft=true -- "$tag"
+          fi
+          gh release upload --repo "$GITHUB_REPOSITORY" --clobber -- "$tag" "$driver"
+          existing="$(find_release "$tag")"
+          check_release "$existing" "$(jq -r '.upstream' <<< "$RELEASE")" "$(jq -r '.patch' <<< "$RELEASE")" "$commit"
+          jq -e --arg digest "sha256:$hash" '.draft == true and any(.assets[]; .digest == $digest)' <<< "$existing" > /dev/null || die 'Uploaded asset digest does not match.'
+          has_verified_asset "$existing" || die 'Uploaded asset or release notes verification failed.'
+          gh release edit --repo "$GITHUB_REPOSITORY" --draft=false -- "$tag"

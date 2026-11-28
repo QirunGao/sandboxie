@@ -47,6 +47,18 @@ static const UCHAR KphpTrustedPublicKey[] =
     0x14, 0xF5, 0x19, 0xAA, 0x2D, 0xEE, 0x50, 0x10
 };
 
+// Local issuer key: trusted for non-developer supporter certificate signatures.
+static const UCHAR KphpLocalCertificatePublicKey[] =
+{
+    0x45, 0x43, 0x53, 0x31, 0x20, 0x00, 0x00, 0x00, 0x11, 0x01, 0x16, 0x45, 0xDD, 0xDB, 0xC8, 0x77,
+    0x21, 0x9C, 0x4B, 0xEE, 0x16, 0x50, 0xA4, 0x2C, 0x54, 0xC1, 0x6D, 0x13, 0xDA, 0xFB, 0x5C, 0x28,
+    0x1F, 0x93, 0x24, 0x6B, 0xAF, 0xC8, 0xA0, 0xCE, 0xD8, 0x1B, 0xE2, 0x4A, 0x19, 0xB0, 0x22, 0x6B,
+    0xBA, 0x7C, 0xB1, 0x73, 0x29, 0x24, 0x44, 0x8A, 0x71, 0x63, 0x2B, 0xE4, 0x8E, 0x6B, 0x0C, 0x9F,
+    0x72, 0x64, 0x64, 0x69, 0x12, 0xE8, 0x3C, 0x0E
+};
+
+C_ASSERT(sizeof(KphpLocalCertificatePublicKey) == 72);
+
 
 typedef struct {
     BCRYPT_ALG_HANDLE algHandle;
@@ -217,11 +229,13 @@ CleanupExit:
     return status;
 }
 
-NTSTATUS KphVerifySignature(
+static NTSTATUS KphpVerifySignatureWithKey(
     _In_ PVOID Hash,
     _In_ ULONG HashSize,
     _In_ PUCHAR Signature,
-    _In_ ULONG SignatureSize
+    _In_ ULONG SignatureSize,
+    _In_ const UCHAR* PublicKey,
+    _In_ ULONG PublicKeySize
     )
 {
     NTSTATUS status;
@@ -235,7 +249,7 @@ NTSTATUS KphVerifySignature(
     if (!NT_SUCCESS(status = BCryptOpenAlgorithmProvider(&signAlgHandle, KPH_SIGN_ALGORITHM, NULL, 0)))
         goto CleanupExit;
     if (!NT_SUCCESS(status = BCryptImportKeyPair(signAlgHandle, NULL, KPH_BLOB_PUBLIC, &keyHandle,
-        (PUCHAR)KphpTrustedPublicKey, sizeof(KphpTrustedPublicKey), 0)))
+        (PUCHAR)PublicKey, PublicKeySize, 0)))
     {
         goto CleanupExit;
     }
@@ -253,6 +267,42 @@ CleanupExit:
         BCryptDestroyKey(keyHandle);
     if (signAlgHandle)
         BCryptCloseAlgorithmProvider(signAlgHandle, 0);
+
+    return status;
+}
+
+NTSTATUS KphVerifySignature(
+    _In_ PVOID Hash,
+    _In_ ULONG HashSize,
+    _In_ PUCHAR Signature,
+    _In_ ULONG SignatureSize
+    )
+{
+    return KphpVerifySignatureWithKey(
+        Hash, HashSize, Signature, SignatureSize,
+        KphpTrustedPublicKey, sizeof(KphpTrustedPublicKey));
+}
+
+static NTSTATUS KphVerifyCertificateSignature(
+    _In_ PVOID Hash,
+    _In_ ULONG HashSize,
+    _In_ PUCHAR Signature,
+    _In_ ULONG SignatureSize,
+    _In_ BOOLEAN AllowLocalIssuer
+    )
+{
+    NTSTATUS status;
+
+    // Preserve the official issuer as the primary trust root.
+    status = KphVerifySignature(Hash, HashSize, Signature, SignatureSize);
+
+    // Retry only on an invalid signature, not on operational errors.
+    if (AllowLocalIssuer && status == STATUS_INVALID_SIGNATURE)
+    {
+        status = KphpVerifySignatureWithKey(
+            Hash, HashSize, Signature, SignatureSize,
+            KphpLocalCertificatePublicKey, sizeof(KphpLocalCertificatePublicKey));
+    }
 
     return status;
 }
@@ -780,7 +830,10 @@ _FX NTSTATUS KphValidateCertificate()
         goto CleanupExit;
     }
 
-    status = KphVerifySignature(hash, hashSize, signature, signatureSize);
+    // Legacy certificates may store the type in LEVEL.
+    const WCHAR* effectiveType = type ? type : level;
+    BOOLEAN isDeveloperCertificate = effectiveType && _wcsicmp(effectiveType, L"DEVELOPER") == 0;
+    status = KphVerifyCertificateSignature(hash, hashSize, signature, signatureSize, !isDeveloperCertificate);
 
     if (NT_SUCCESS(status) && key) {
         if (_wcsicmp(key, L"46329469461254954325945934569378") == 0  // Y - CC
@@ -898,7 +951,7 @@ _FX NTSTATUS KphValidateCertificate()
         ;
     else if (_wcsicmp(type, L"CONTRIBUTOR") == 0)
         Verify_CertInfo.type = eCertContributor;
-    else if (_wcsicmp(type, L"DEVELOPER") == 0)
+    else if (isDeveloperCertificate)
         Verify_CertInfo.type = eCertDeveloper;
     else if (_wcsicmp(type, L"ETERNAL") == 0)
         Verify_CertInfo.type = eCertEternal;
